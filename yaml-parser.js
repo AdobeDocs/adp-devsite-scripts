@@ -250,6 +250,8 @@ function tokenizeLines(yamlContent) {
   for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex += 1) {
     const cleanedLine = stripComment(rawLines[lineIndex]);
     if (!cleanedLine.trim()) continue;
+    // A "---" document start marker before any content (common at the top of YAML files) is not data
+    if (tokens.length === 0 && /^---\s*$/.test(cleanedLine)) continue;
 
     tokens.push({
       indent: cleanedLine.search(/\S/),
