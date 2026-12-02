@@ -132,7 +132,11 @@ function resolveFeedLocation(rssfeed, siteBase, defaultFeedPath, repoRawBaseUrl)
         return { feedPath, feedUrl: urlFor(feedPath), rawBaseUrl: repoRawBaseUrl };
     }
 
-    const raw = rssfeed.match(/^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(?:refs\/heads\/)?([^/]+)\/(.+)$/i);
+    // Branch names can contain slashes (feature/rss-feed), so the branch is everything up to
+    // the src/pages/ folder; otherwise fall back to a single-segment branch.
+    const raw =
+        rssfeed.match(/^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(?:refs\/heads\/)?(.+?)\/(src\/pages\/.+)$/i) ||
+        rssfeed.match(/^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(?:refs\/heads\/)?([^/]+)\/(.+)$/i);
     if (raw) {
         const [, owner, repo, branch, repoPath] = raw;
         return {
@@ -298,22 +302,27 @@ function normalizeDate(value) {
     return match ? match[0] : null;
 }
 
+/**
+ * Same ID the changelog block gives each release card (renderReleaseCard in
+ * adp-devsite hlx_statics/blocks/changelog/changelog.js), so a feed item jumps to its card:
+ *   version 4.58.15        -> "4-58-15"
+ *   date only, 2026-10-21  -> "docs-2026-10-21"
+ * Releases with neither get a position-based ID on the page, so they link to the page itself.
+ */
+function releaseCardId(release) {
+    const version = String(release.version ?? "").trim();
+    if (version) return version.replace(/\./g, "-");
+    const rawDate = String(release.date ?? "").trim();
+    return rawDate ? `docs-${rawDate}` : "";
+}
+
 function buildItem(release, ctx) {
     const version = release.version ? String(release.version).replace(/^v/i, "") : null;
     const date = normalizeDate(release.date);
 
     const title = version ? `v${version}` : (release.title || date || "Update");
 
-    // Anchor matching the rendered changelog heading, e.g. "## [v4.58.15] 2026-10-21"
-    let anchor;
-    if (version) {
-        anchor = slugify(`v${version} ${date || ""}`);
-    } else if (date) {
-        anchor = date.replace(/^\d{4}-/, "");
-    } else {
-        anchor = slugify(title);
-    }
-
+    const anchor = releaseCardId(release);
     const guid = [version, date].filter(Boolean).join("-") || slugify(title);
     const link = anchor ? `${ctx.changelogUrl}#${anchor}` : ctx.changelogUrl;
     const pubDate = date ? new Date(`${date}T00:00:00Z`).toUTCString() : null;
