@@ -55,7 +55,9 @@ async function getYamlChangeLogXmlContent(owner, repo, githubToken, changeLogFil
     const normalizedChangeLogPath = changeLogFilePath.replace(/\\/g, "/");
     const changelogRepoDir = path.posix.dirname(normalizedChangeLogPath);
     const settingsPath = `${changelogRepoDir}/changelog-settings.yaml`;
-    const settings = toObject(parseYaml(await fetchFileContent(owner, repo, githubToken, settingsPath, ref) || ""));
+    // The block also accepts the settings nested under `settings:` or `metadata:`
+    const rawSettings = toObject(parseYaml(await fetchFileContent(owner, repo, githubToken, settingsPath, ref) || ""));
+    const settings = toObject(rawSettings.settings || rawSettings.metadata || rawSettings);
 
     const configContent = await fetchFileContent(owner, repo, githubToken, CONFIG_PATH, ref);
     const siteBase = `${SITE_ORIGIN}${extractPathPrefix(configContent)}`;
@@ -76,6 +78,7 @@ async function getYamlChangeLogXmlContent(owner, repo, githubToken, changeLogFil
         description: data.description || settings.page?.description || "Release notes and changelog updates.",
         modules: data.modules || {},
         kinds: settings.kinds || data.kinds || {},
+        cardIds: assignReleaseCardIds(data.releases, settings),
         siteBase,
         rawBaseUrl: target.rawBaseUrl,
         changelogDir,
@@ -302,18 +305,99 @@ function normalizeDate(value) {
     return match ? match[0] : null;
 }
 
+// ---------------------------------------------------------------------------
+// Release card IDs
+//
+// Mirrors how the changelog block (adp-devsite hlx_statics/blocks/changelog/changelog.js)
+// assigns each release card's id, so a feed item's link jumps to its card. Keep in sync.
+// ---------------------------------------------------------------------------
+
+function slugifyAnchorPart(value) {
+    return String(value ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/\./g, "-")
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/-+/g, "-")
+        .replace(/^-|-$/g, "");
+}
+
+// The block's parseDate: year and the trimmed raw date string
+function parseReleaseDate(value) {
+    const rawDate = String(value ?? "").trim();
+    if (!rawDate) return { year: "", rawDate };
+    const iso = rawDate.match(/^(\d{4})(?:-\d{2}(?:-\d{2})?)?$/);
+    if (iso) return { year: iso[1], rawDate };
+    const parsed = new Date(rawDate);
+    return { year: isNaN(parsed.getTime()) ? "" : String(parsed.getUTCFullYear()), rawDate };
+}
+
+// The block's findMatchingArchiveGroup: archived releases are listed without a card id
+function isArchivedRelease(release, settings) {
+    const archive = settings.archive;
+    if (!archive?.enabled || !Array.isArray(archive.groups)) return false;
+
+    const { year } = parseReleaseDate(release.date);
+    const releaseYear = year
+        ? parseInt(year, 10)
+        : (release.date ? parseInt(String(release.date).slice(0, 4), 10) : null);
+    if (releaseYear === null || isNaN(releaseYear)) return false;
+
+    // The first group whose before_year applies wins; it must have an id to be rendered as a group
+    const group = archive.groups.find(g =>
+        g?.applies_to?.before_year && releaseYear < parseInt(g.applies_to.before_year, 10));
+    return Boolean(group && group.id !== undefined);
+}
+
 /**
- * Same ID the changelog block gives each release card (renderReleaseCard in
- * adp-devsite hlx_statics/blocks/changelog/changelog.js), so a feed item jumps to its card:
- *   version 4.58.15        -> "4-58-15"
- *   date only, 2026-10-21  -> "docs-2026-10-21"
- * Releases with neither get a position-based ID on the page, so they link to the page itself.
+ * Returns a Map of release -> card id, e.g.
+ *   version 4.58.15              -> "4-58-15"
+ *   date-only release 2026-10-21 -> "docs-2026-10-21"
+ *   two 4.55.8 releases          -> "4-55-8-sdk-2026-03-04", "4-55-8-sdk-2026-02-25"
+ * Ids are made unique across the non-archived releases in YAML order, as the block does.
+ * Archived releases get no entry, so their items link to the changelog page itself.
  */
-function releaseCardId(release) {
-    const version = String(release.version ?? "").trim();
-    if (version) return version.replace(/\./g, "-");
-    const rawDate = String(release.date ?? "").trim();
-    return rawDate ? `docs-${rawDate}` : "";
+function assignReleaseCardIds(releases, settings) {
+    const active = releases.filter(release => !isArchivedRelease(release, settings));
+
+    const baseIds = active.map((release, idx) => {
+        const { year, rawDate } = parseReleaseDate(release.date);
+        if (release.version) return slugifyAnchorPart(release.version) || `release-${idx + 1}`;
+        if (rawDate) return `docs-${slugifyAnchorPart(rawDate)}`;
+        if (release.title) return `release-${slugifyAnchorPart(release.title) || idx + 1}`;
+        return `release-${year || "entry"}-${idx + 1}`;
+    });
+
+    const baseIdCounts = new Map();
+    baseIds.forEach(id => baseIdCounts.set(id, (baseIdCounts.get(id) || 0) + 1));
+
+    const usedIds = new Set(["filters"]);
+    const cardIds = new Map();
+    active.forEach((release, idx) => {
+        const baseId = baseIds[idx];
+        let candidate = baseId;
+
+        if (baseIdCounts.get(baseId) > 1 || usedIds.has(baseId)) {
+            const { rawDate } = parseReleaseDate(release.date);
+            const disambiguators = (release.version
+                ? [release.kind, release.title, rawDate]
+                : [release.kind, release.title])
+                .map(slugifyAnchorPart)
+                .filter(Boolean);
+            if (disambiguators.length) candidate = `${baseId}-${disambiguators.join("-")}`;
+        }
+
+        if (usedIds.has(candidate)) {
+            let suffix = 2;
+            while (usedIds.has(`${candidate}-${suffix}`)) suffix += 1;
+            candidate = `${candidate}-${suffix}`;
+        }
+
+        usedIds.add(candidate);
+        cardIds.set(release, candidate);
+    });
+
+    return cardIds;
 }
 
 function buildItem(release, ctx) {
@@ -322,7 +406,7 @@ function buildItem(release, ctx) {
 
     const title = version ? `v${version}` : (release.title || date || "Update");
 
-    const anchor = releaseCardId(release);
+    const anchor = ctx.cardIds?.get(release) || "";
     const guid = [version, date].filter(Boolean).join("-") || slugify(title);
     const link = anchor ? `${ctx.changelogUrl}#${anchor}` : ctx.changelogUrl;
     const pubDate = date ? new Date(`${date}T00:00:00Z`).toUTCString() : null;
